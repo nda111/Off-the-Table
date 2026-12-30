@@ -415,6 +415,31 @@ globalThis.runCBDUITests = async function ({ contentSource, queueSource, i18nSou
         "A non-palette accent variable matching a palette color is the account's choice");
     }
     delete document.documentElement.dataset.chatTheme;
+    // ChatGPT since its 2026 redesign: the choice is --color-accent and <html data-accent>,
+    // beside saturated one-color tokens (--accent-yellow-...) that must never win.
+    const palette = ":root { --color-chat-accent-yellow: rgb(250, 204, 21); --color-chat-accent-purple: rgb(140, 90, 250);"
+      + " --color-chat-accent-green: rgb(30, 200, 90); --accent-yellow-background-emphasis: rgb(250, 204, 21);"
+      + " --app-color-accent-yellow: rgb(250, 204, 21); }";
+    themeTag.textContent = palette + ":root { --color-accent: rgb(140, 90, 250); }";
+    mode(false); mode(true);
+    if (getComputedStyle(document.documentElement).getPropertyValue("--color-accent").trim()) {
+      const css = document.getElementById("cbd-theme").textContent;
+      assert(css.includes("--cbd-accent: var(--color-accent)"), "ChatGPT's own --color-accent wins over a saturated yellow token");
+      themeTag.textContent = palette;
+      document.documentElement.dataset.accent = "purple";
+      mode(false); mode(true);
+      assert(document.getElementById("cbd-theme").textContent.includes("var(--color-chat-accent-purple)"),
+        "Without --color-accent, <html data-accent> names the palette entry");
+      delete document.documentElement.dataset.accent;
+      mode(false); mode(true);
+      assert(!/var\(--(accent-yellow|app-color-accent-yellow)/.test(document.getElementById("cbd-theme").textContent),
+        "A token named for one color is never taken as the account's accent");
+      themeTag.textContent = palette + ":root { --color-accent: rgb(13, 13, 13); }";
+      mode(false); mode(true);
+      assert(document.getElementById("cbd-theme").textContent.includes("--cbd-accent: var(--color-accent)"),
+        "A black accent is still the account's choice");
+    }
+    assert(!document.querySelector("[data-cbd-probe]"), "The color probe leaves the page after each read");
     themeTag.remove();
     assert(status().selected === 0 && label(selectionButton()) === "전체 선택", "Turning delete mode OFF and ON again resets the selection");
     const enter = () => etaLink.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));

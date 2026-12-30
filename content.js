@@ -727,6 +727,34 @@
     const alpha = rgb[4] === undefined ? 1 : rgb[4].endsWith("%") ? parseFloat(rgb[4]) / 100 : parseFloat(rgb[4]);
     return [+rgb[1], +rgb[2], +rgb[3], alpha];
   }
+  // A variable's color as the browser resolves it. ChatGPT writes colors as relative
+  // colors (oklab(from ...)), color-mix() and a light/dark var() trick that a canvas
+  // can't parse, so the variable is applied to a hidden probe and its computed color
+  // read back; the raw text is parsed only where the engine can't (as in tests).
+  let colorProbe = null;
+  const PROBE_FALLBACK = "rgb(1, 2, 3)";
+  function resolveVariable(name, raw) {
+    if (!raw) return null;
+    const host = document.body || document.documentElement;
+    if (host) {
+      if (!colorProbe) colorProbe = document.createElement("i");
+      colorProbe.setAttribute("data-cbd-probe", "");
+      colorProbe.style.cssText = `position: absolute; width: 0; height: 0; overflow: hidden; color: var(${name}, ${PROBE_FALLBACK});`;
+      if (colorProbe.parentNode !== host) host.append(colorProbe);
+      try {
+        const value = view.getComputedStyle(colorProbe).color;
+        const color = rgbaOf(value);
+        const inherited = rgbaOf(view.getComputedStyle(host).color);
+        const missing = color && color[0] === 1 && color[1] === 2 && color[2] === 3;
+        // A variable that isn't a valid color leaves the probe with the inherited color.
+        if (color && !missing && !(inherited && color.every((v, i) => v === inherited[i]) && rgbaOf(raw))) return color;
+      } catch { /* fall back to the raw text */ }
+    }
+    return rgbaOf(raw);
+  }
+  function releaseProbe() { colorProbe?.remove(); }
+  const COLOR_WORDS = new Set(["red", "orange", "yellow", "lime", "green", "teal", "cyan", "blue", "violet", "purple",
+    "magenta", "pink", "coral", "orchid", "slate", "gray", "grey", "black", "white", "brown"]);
   const saturation = ([r, g, b]) => (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
   const luminance = ([r, g, b]) => (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
   function customPropertyNames() {
@@ -762,8 +790,18 @@
     const valueOf = name => scopes.map(style => style.getPropertyValue(name).trim()).find(Boolean) || "";
     const usable = color => color && color[3] >= 0.6 && saturation(color) >= 0.2;
     const same = (a, b) => a.slice(0, 3).every((v, i) => Math.abs(v - b[i]) <= 3);
+
+    // 0. ChatGPT's own accent token. Since its 2026 redesign the account's choice is set
+    // as --color-accent (var(--color-chat-accent-<key>), or a preset's accent) on <html>.
+    // It is taken whatever its saturation: a black or gray accent is still the choice.
+    const own = resolveVariable("--color-accent", valueOf("--color-accent"));
+    if (own && own[3] >= 0.6) return { name: "--color-accent", color: own, via: "ChatGPT's accent" };
+
+    // Tokens named for one color (--accent-yellow-..., --app-color-accent-red) are palette
+    // entries, never the account's choice, however saturated they are.
+    const oneColor = name => name.toLowerCase().split(/[^a-z]+/).some(word => COLOR_WORDS.has(word));
     const accents = [...names].filter(name => /accent/i.test(name) && !name.startsWith("--cbd-"))
-      .map(name => ({ name, color: rgbaOf(valueOf(name)) })).filter(item => usable(item.color));
+      .map(name => ({ name, color: resolveVariable(name, valueOf(name)) })).filter(item => usable(item.color));
 
     const families = new Map();
     for (const item of accents) {
@@ -776,7 +814,7 @@
     const inPalette = new Set(palette.map(item => item.name));
 
     // 1. An accent variable outside the palette, preferably one equal to a palette color.
-    const direct = accents.filter(item => !inPalette.has(item.name))
+    const direct = accents.filter(item => !inPalette.has(item.name) && !oneColor(item.name))
       .map(item => ({ ...item, score: saturation(item.color) + (palette.some(p => same(p.color, item.color)) ? 1 : 0)
         + (/(^--(color-)?(chat-|theme-|user-)?accent)$/i.test(item.name) ? 0.5 : 0) }))
       .sort((a, b) => b.score - a.score)[0];
@@ -786,6 +824,11 @@
     // 2. A palette key named on the root elements or in the page's saved settings.
     const words = new Set();
     const addWords = text => { for (const word of String(text).toLowerCase().split(/[^a-z]+/)) if (word) words.add(word); };
+    // <html data-accent="purple"> is ChatGPT's own key for the choice; try it first.
+    const key = (document.documentElement?.dataset.accent || "").toLowerCase().replace(/^light_/, "");
+    const chat = palette.filter(item => !/text|on-/i.test(item.name));
+    const named = chat.find(item => item.key === key) || palette.find(item => item.key === key);
+    if (named) return { ...named, via: "data-accent" };
     for (const node of [document.documentElement, document.body]) {
       for (const attr of node?.attributes || []) if (attr.name !== "style" && !attr.name.startsWith("data-cbd")) addWords(attr.value);
     }
@@ -806,7 +849,7 @@
     const elements = document.body ? document.body.getElementsByTagName("*") : [];
     for (let i = 0; i < Math.min(elements.length, 4000); i++) {
       const node = elements[i];
-      if (node.closest?.(".cbd-bar, .cbd-side-switch, [data-cbd-item]")) continue;
+      if (node.closest?.(".cbd-bar, .cbd-side-switch, [data-cbd-item], [data-cbd-probe]")) continue;
       const style = view.getComputedStyle(node);
       for (const value of [style.color, style.backgroundColor, style.borderTopColor, style.fill]) {
         const color = rgbaOf(value);
@@ -835,6 +878,7 @@
     // At document_start <html> may not exist yet; syncRoots retries once it does.
     if (destroyed || !document.documentElement) return;
     const accent = findAccent(customPropertyNames());
+    releaseProbe();
     const surface = surfaceColor();
     const text = rgbaOf(view.getComputedStyle(document.body || document.documentElement).color) || [17, 17, 17, 1];
     const accentColor = accent?.color || text;
@@ -1452,6 +1496,7 @@
     if (themeScheduled) cancelAnimationFrame(themeScheduled);
     clearTimeout(themeRetry);
     themeStyle.remove();
+    releaseProbe();
     sidebarObserver.disconnect();
     if (scheduled) cancelAnimationFrame(scheduled);
     if (rootsScheduled) cancelAnimationFrame(rootsScheduled);
